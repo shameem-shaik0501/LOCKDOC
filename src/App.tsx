@@ -120,27 +120,39 @@ export default function App() {
     };
   }, []);
 
-  const refreshData = useCallback(async () => {
-    if (!user) return;
-    setLoadingDocs(true);
-    setDocsError(null);
-    try {
-      const [ownedRes, sharedRes] = await Promise.all([
-        api.listOwnedDocuments(),
-        api.listSharedDocuments(),
-      ]);
-      setOwnedDocs(ownedRes.documents);
-      setSharedDocs(sharedRes.documents);
-    } catch (err) {
-      setDocsError(
-        err instanceof ApiError
-          ? err.message
-          : 'Unable to load vault documents.',
-      );
-    } finally {
-      setLoadingDocs(false);
-    }
-  }, [user]);
+  const refreshData = useCallback(
+    async (silent = false) => {
+      if (!user) return;
+      if (!silent) {
+        setLoadingDocs(true);
+        setDocsError(null);
+      }
+      try {
+        const [ownedRes, sharedRes] = await Promise.all([
+          api.listOwnedDocuments(),
+          api.listSharedDocuments(),
+        ]);
+        setOwnedDocs(ownedRes.documents);
+        setSharedDocs(sharedRes.documents);
+        if (!silent) {
+          setDocsError(null);
+        }
+      } catch (err) {
+        if (!silent) {
+          setDocsError(
+            err instanceof ApiError
+              ? err.message
+              : 'Unable to load vault documents.',
+          );
+        }
+      } finally {
+        if (!silent) {
+          setLoadingDocs(false);
+        }
+      }
+    },
+    [user],
+  );
 
   useEffect(() => {
     if (user) {
@@ -148,12 +160,12 @@ export default function App() {
     }
   }, [user, refreshData]);
 
-  // Real-time WebSocket sync (strictly privacy-scoped by server per authenticated user)
+  // Real-time WebSocket sync (with automatic visibility-aware polling fallback on serverless)
   useEffect(() => {
     if (!user) return;
     const disconnect = connectRealtime({
       onDocumentsUpdated: (evt) => {
-        refreshData();
+        refreshData(true);
         if (evt.revokedDocumentId) {
           setViewerTarget((curr) => {
             if (
@@ -178,7 +190,7 @@ export default function App() {
         setLatestChatMessage(msg);
       },
       onReconnect: () => {
-        refreshData();
+        refreshData(true);
         setAuditRefreshSignal((n) => n + 1);
         setChatSyncSignal((n) => n + 1);
       },

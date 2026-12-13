@@ -112,49 +112,64 @@ export function AuditTrailView({
   const [actionFilter, setActionFilter] = useState('all');
   const [search, setSearch] = useState('');
 
-  const loadAudit = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      if (documentFilterId) {
-        const res = await api.getDocumentAuditLog(documentFilterId);
-        let filtered = res.entries;
-        if (actionFilter !== 'all') {
-          filtered = filtered.filter((e) => e.action === actionFilter);
+  const loadAudit = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        if (documentFilterId) {
+          const res = await api.getDocumentAuditLog(documentFilterId);
+          let filtered = res.entries;
+          if (actionFilter !== 'all') {
+            filtered = filtered.filter((e) => e.action === actionFilter);
+          }
+          if (search.trim()) {
+            const q = search.trim().toLowerCase();
+            filtered = filtered.filter(
+              (e) =>
+                e.actorEmail.toLowerCase().includes(q) ||
+                e.actorName.toLowerCase().includes(q) ||
+                (e.targetUserEmail ?? '').toLowerCase().includes(q) ||
+                e.action.toLowerCase().includes(q),
+            );
+          }
+          setEntries(filtered);
+        } else {
+          const res = await api.getAuditLog({
+            action: actionFilter,
+            search: search.trim() || undefined,
+            limit: 300,
+          });
+          setEntries(res.entries);
         }
-        if (search.trim()) {
-          const q = search.trim().toLowerCase();
-          filtered = filtered.filter(
-            (e) =>
-              e.actorEmail.toLowerCase().includes(q) ||
-              e.actorName.toLowerCase().includes(q) ||
-              (e.targetUserEmail ?? '').toLowerCase().includes(q) ||
-              e.action.toLowerCase().includes(q),
+      } catch (err) {
+        if (!silent) {
+          setError(
+            err instanceof ApiError
+              ? err.message
+              : 'Unable to load audit trail.',
           );
         }
-        setEntries(filtered);
-      } else {
-        const res = await api.getAuditLog({
-          action: actionFilter,
-          search: search.trim() || undefined,
-          limit: 300,
-        });
-        setEntries(res.entries);
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
       }
-    } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : 'Unable to load audit trail.',
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [documentFilterId, actionFilter, search]);
+    },
+    [documentFilterId, actionFilter, search],
+  );
 
   useEffect(() => {
-    loadAudit();
-  }, [loadAudit, refreshSignal]);
+    loadAudit(false);
+  }, [loadAudit]);
+
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      loadAudit(true);
+    }
+  }, [refreshSignal, loadAudit]);
 
   return (
     <div className="space-y-6">
@@ -182,7 +197,7 @@ export function AuditTrailView({
 
         <button
           type="button"
-          onClick={loadAudit}
+          onClick={() => loadAudit(false)}
           aria-label="Refresh audit trail"
           className="p-2 rounded-[6px] bg-white/[0.07] hover:bg-white/15 border border-white/20 text-[#D4E4FF] hover:text-[#F9F8F6] shrink-0 self-start sm:self-center cursor-pointer"
         >

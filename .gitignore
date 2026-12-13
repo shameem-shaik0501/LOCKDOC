@@ -1,9 +1,20 @@
+# Dependencies & builds
 node_modules/
 build/
 dist/
 coverage/
+
+# Environment & secrets
+.env
+.env.local
+.env.*
+!.env.example
+
+# Workspace & platform artifacts
+.aistudio/
+.vercel/
+data/
+
+# OS & logs
 .DS_Store
 *.log
-.env*
-!.env.example
-data/

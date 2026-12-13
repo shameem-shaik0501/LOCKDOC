@@ -27,7 +27,7 @@ export function toSafeUser(row: UserRow): SafeUser {
     roleId: row.role_id,
     name: row.name,
     email: row.email,
-    role: row.role,
+    role: 'user',
     createdAt: row.created_at,
   };
 }

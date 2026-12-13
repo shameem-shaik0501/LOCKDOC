@@ -1,16 +1,18 @@
-import Database from 'better-sqlite3';
+import type BetterSqlite3 from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
-import {MongoClient, type Collection, type Db} from 'mongodb';
+import {GridFSBucket, MongoClient, type Collection, type Db} from 'mongodb';
+import os from 'os';
 import path from 'path';
+import {Readable} from 'stream';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = process.env.VERCEL
+  ? path.resolve(os.tmpdir(), 'lockdoc-data')
+  : path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
 const SQLITE_DB_PATH = path.resolve(DATA_DIR, 'trustvault.db');
 
-fs.mkdirSync(UPLOAD_DIR, {recursive: true});
-
-export type UserRole = 'user' | 'admin';
+export type UserRole = 'user';
 export type SharePermission = 'view' | 'download';
 export type AuditAction =
   | 'signup'
@@ -104,6 +106,15 @@ export interface ChatMessageRow {
   created_at: string;
 }
 
+export interface RealtimeEventRow {
+  seq: number;
+  id: string;
+  target_user_id: string;
+  event_type: string;
+  payload: string;
+  created_at: string;
+}
+
 export interface AppendAuditInput {
   actorId: string;
   actorEmail: string;
@@ -144,11 +155,16 @@ function hashSeedPassword(password: string): string {
   return `${salt}:${derived}`;
 }
 
-export function resolveSafeUploadPath(storageKey: string): string {
+export function validateStorageKey(storageKey: string): string {
   const baseName = path.basename(storageKey);
   if (baseName !== storageKey || !/^[a-f0-9-]+\.bin$/i.test(baseName)) {
     throw new Error('Invalid storage key');
   }
+  return baseName;
+}
+
+export function resolveSafeUploadPath(storageKey: string): string {
+  const baseName = validateStorageKey(storageKey);
   const resolved = path.resolve(UPLOAD_DIR, baseName);
   const boundary = UPLOAD_DIR.endsWith(path.sep)
     ? UPLOAD_DIR
@@ -163,6 +179,15 @@ export interface VaultStore {
   readonly driver: 'mongodb' | 'sqlite';
   init(): Promise<void>;
   close(): Promise<void>;
+
+  // File payload storage (MongoDB GridFS in MongoDB mode, local disk in SQLite mode)
+  saveFileBlob(
+    storageKey: string,
+    buffer: Buffer,
+    mimeType: string,
+  ): Promise<void>;
+  openFileStream(storageKey: string): Promise<NodeJS.ReadableStream | null>;
+  deleteFileBlob(storageKey: string): Promise<void>;
 
   // Users
   findUserById(id: string): Promise<UserRow | null>;
@@ -296,10 +321,22 @@ export interface VaultStore {
     >
   >;
   createChatMessage(msg: ChatMessageRow): Promise<void>;
+
+  // Serverless-safe DB-backed incremental realtime sync events (strictly user-scoped)
+  appendRealtimeEvents(
+    targetUserIds: Iterable<string>,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): Promise<void>;
+  listRealtimeEventsForUser(
+    userId: string,
+    options?: {afterSeq?: number; since?: string; limit?: number},
+  ): Promise<RealtimeEventRow[]>;
+  getLatestRealtimeSeqForUser(userId: string): Promise<number>;
 }
 
 // ============================================================================
-// PRIMARY IMPLEMENTATION: OFFICIAL MONGODB DRIVER (MONGODB_URI)
+// PRIMARY IMPLEMENTATION: OFFICIAL MONGODB DRIVER + GRIDFS (MONGODB_URI)
 // ============================================================================
 
 interface MongoUserDoc extends UserRow {
@@ -312,10 +349,17 @@ interface MongoCounterDoc {
   seq: number;
 }
 
+interface MongoRealtimeEventDoc extends RealtimeEventRow {
+  expires_at: Date;
+}
+
+const REALTIME_EVENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours auto-cleanup in Atlas
+
 class MongoVaultStore implements VaultStore {
   readonly driver = 'mongodb' as const;
   private client: MongoClient;
   private db!: Db;
+  private bucket!: GridFSBucket;
   private users!: Collection<MongoUserDoc>;
   private sessions!: Collection<SessionRow>;
   private documents!: Collection<DocumentRow>;
@@ -323,12 +367,17 @@ class MongoVaultStore implements VaultStore {
   private auditLogs!: Collection<AuditLogRow>;
   private counters!: Collection<MongoCounterDoc>;
   private chatMessages!: Collection<ChatMessageRow>;
+  private realtimeEvents!: Collection<MongoRealtimeEventDoc>;
   private readonly dbName: string;
 
   constructor(uri: string, dbName: string) {
+    // Serverless-safe pooling for MongoDB Atlas M0 free tier (cached on globalThis)
     this.client = new MongoClient(uri, {
-      serverSelectionTimeoutMS: 8000,
-      connectTimeoutMS: 8000,
+      maxPoolSize: 5,
+      minPoolSize: 0,
+      maxIdleTimeMS: 15000,
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
     });
     this.dbName = dbName;
   }
@@ -337,6 +386,7 @@ class MongoVaultStore implements VaultStore {
     await this.client.connect();
     await this.client.db('admin').command({ping: 1});
     this.db = this.client.db(this.dbName);
+    this.bucket = new GridFSBucket(this.db, {bucketName: 'document_files'});
 
     this.users = this.db.collection<MongoUserDoc>('users');
     this.sessions = this.db.collection<SessionRow>('sessions');
@@ -345,6 +395,8 @@ class MongoVaultStore implements VaultStore {
     this.auditLogs = this.db.collection<AuditLogRow>('audit_logs');
     this.counters = this.db.collection<MongoCounterDoc>('counters');
     this.chatMessages = this.db.collection<ChatMessageRow>('chat_messages');
+    this.realtimeEvents =
+      this.db.collection<MongoRealtimeEventDoc>('realtime_events');
 
     // Create MongoDB indexes for uniqueness and fast queries
     await Promise.all([
@@ -376,6 +428,11 @@ class MongoVaultStore implements VaultStore {
 
       this.chatMessages.createIndex({sender_id: 1, recipient_id: 1, created_at: 1}),
       this.chatMessages.createIndex({recipient_id: 1, created_at: 1}),
+
+      this.realtimeEvents.createIndex({seq: 1}, {unique: true}),
+      this.realtimeEvents.createIndex({target_user_id: 1, seq: 1}),
+      this.realtimeEvents.createIndex({target_user_id: 1, created_at: 1}),
+      this.realtimeEvents.createIndex({expires_at: 1}, {expireAfterSeconds: 0}),
     ]);
 
     await this.seedDefaultAccounts();
@@ -383,6 +440,45 @@ class MongoVaultStore implements VaultStore {
 
   async close(): Promise<void> {
     await this.client.close();
+  }
+
+  // ---- File Payloads (MongoDB GridFS — works on serverless read-only filesystems) ----
+
+  async saveFileBlob(
+    storageKey: string,
+    buffer: Buffer,
+    mimeType: string,
+  ): Promise<void> {
+    const safeKey = validateStorageKey(storageKey);
+    await new Promise<void>((resolve, reject) => {
+      const uploadStream = this.bucket.openUploadStream(safeKey, {
+        metadata: {mimeType},
+      });
+      Readable.from(buffer)
+        .pipe(uploadStream)
+        .on('error', reject)
+        .on('finish', () => resolve());
+    });
+  }
+
+  async openFileStream(
+    storageKey: string,
+  ): Promise<NodeJS.ReadableStream | null> {
+    const safeKey = validateStorageKey(storageKey);
+    const files = await this.bucket
+      .find({filename: safeKey})
+      .limit(1)
+      .toArray();
+    if (files.length === 0) return null;
+    return this.bucket.openDownloadStream(files[0]._id);
+  }
+
+  async deleteFileBlob(storageKey: string): Promise<void> {
+    const safeKey = validateStorageKey(storageKey);
+    const files = await this.bucket.find({filename: safeKey}).toArray();
+    for (const f of files) {
+      await this.bucket.delete(f._id);
+    }
   }
 
   private stripUser(doc: MongoUserDoc | null): UserRow | null {
@@ -393,7 +489,7 @@ class MongoVaultStore implements VaultStore {
       name: doc.name,
       email: doc.email,
       password_hash: doc.password_hash,
-      role: doc.role,
+      role: 'user',
       created_at: doc.created_at,
     };
   }
@@ -408,17 +504,24 @@ class MongoVaultStore implements VaultStore {
         ],
       });
       if (!existing) {
-        await this.users.insertOne({
-          id: crypto.randomUUID(),
-          role_id: acc.roleId,
-          role_id_lower: acc.roleId.toLowerCase(),
-          name: acc.name,
-          email: acc.email,
-          email_lower: acc.email.toLowerCase(),
-          password_hash: hashSeedPassword(acc.password),
-          role: 'user',
-          created_at: now,
-        });
+        try {
+          await this.users.insertOne({
+            id: crypto.randomUUID(),
+            role_id: acc.roleId,
+            role_id_lower: acc.roleId.toLowerCase(),
+            name: acc.name,
+            email: acc.email,
+            email_lower: acc.email.toLowerCase(),
+            password_hash: hashSeedPassword(acc.password),
+            role: 'user',
+            created_at: now,
+          });
+        } catch (err: unknown) {
+          // Ignore concurrent cold-start duplicate key race during seeding
+          const code =
+            err && typeof err === 'object' ? (err as {code?: unknown}).code : null;
+          if (code !== 11000) throw err;
+        }
       }
     }
   }
@@ -924,17 +1027,98 @@ class MongoVaultStore implements VaultStore {
   async createChatMessage(msg: ChatMessageRow): Promise<void> {
     await this.chatMessages.insertOne({...msg});
   }
+
+  // ---- Serverless-Safe Incremental Realtime Cursor Events ----
+
+  async appendRealtimeEvents(
+    targetUserIds: Iterable<string>,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const uniqueTargets = [...new Set(targetUserIds)].filter(
+      (id) => typeof id === 'string' && id.length > 0,
+    );
+    if (uniqueTargets.length === 0) return;
+
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + REALTIME_EVENT_TTL_MS);
+    const serialized = JSON.stringify(payload);
+
+    const counter = await this.counters.findOneAndUpdate(
+      {_id: 'realtime_events_seq'},
+      {$inc: {seq: uniqueTargets.length}},
+      {upsert: true, returnDocument: 'after'},
+    );
+    const endSeq = counter?.seq ?? uniqueTargets.length;
+    const startSeq = endSeq - uniqueTargets.length + 1;
+
+    const docs: MongoRealtimeEventDoc[] = uniqueTargets.map((uid, idx) => ({
+      seq: startSeq + idx,
+      id: crypto.randomUUID(),
+      target_user_id: uid,
+      event_type: eventType,
+      payload: serialized,
+      created_at: createdAt,
+      expires_at: expiresAt,
+    }));
+
+    await this.realtimeEvents.insertMany(docs, {ordered: false});
+  }
+
+  async listRealtimeEventsForUser(
+    userId: string,
+    options?: {afterSeq?: number; since?: string; limit?: number},
+  ): Promise<RealtimeEventRow[]> {
+    const limit = Math.min(Math.max(1, options?.limit ?? 100), 200);
+    const filter: Record<string, unknown> = {target_user_id: userId};
+
+    if (
+      typeof options?.afterSeq === 'number' &&
+      Number.isFinite(options.afterSeq) &&
+      options.afterSeq >= 0
+    ) {
+      filter.seq = {$gt: Math.floor(options.afterSeq)};
+    } else if (typeof options?.since === 'string' && options.since.trim()) {
+      filter.created_at = {$gt: options.since.trim()};
+    }
+
+    const rows = await this.realtimeEvents
+      .find(filter)
+      .sort({seq: 1})
+      .limit(limit)
+      .toArray();
+
+    return rows.map((r) => ({
+      seq: r.seq,
+      id: r.id,
+      target_user_id: r.target_user_id,
+      event_type: r.event_type,
+      payload: r.payload,
+      created_at: r.created_at,
+    }));
+  }
+
+  async getLatestRealtimeSeqForUser(userId: string): Promise<number> {
+    const latest = await this.realtimeEvents.findOne(
+      {target_user_id: userId},
+      {sort: {seq: -1}, projection: {seq: 1}},
+    );
+    return latest?.seq ?? 0;
+  }
 }
 
 // ============================================================================
-// LOCAL PERSISTENT FALLBACK (when MONGODB_URI is not yet configured in .env)
+// LOCAL PERSISTENT FALLBACK (lazy-loads better-sqlite3 only when MONGODB_URI is unset)
 // ============================================================================
 
 class SqliteVaultStore implements VaultStore {
   readonly driver = 'sqlite' as const;
-  private sqlite!: Database.Database;
+  private sqlite!: BetterSqlite3.Database;
 
   async init(): Promise<void> {
+    fs.mkdirSync(UPLOAD_DIR, {recursive: true});
+    const {default: Database} = await import('better-sqlite3');
     this.sqlite = new Database(SQLITE_DB_PATH);
     this.sqlite.pragma('journal_mode = WAL');
     this.sqlite.pragma('foreign_keys = ON');
@@ -947,7 +1131,7 @@ class SqliteVaultStore implements VaultStore {
         name TEXT NOT NULL,
         email TEXT UNIQUE NOT NULL,
         password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('user', 'admin')) DEFAULT 'user',
+        role TEXT NOT NULL CHECK(role IN ('user')) DEFAULT 'user',
         created_at TEXT NOT NULL
       );
 
@@ -1046,6 +1230,20 @@ class SqliteVaultStore implements VaultStore {
 
       CREATE INDEX IF NOT EXISTS idx_chat_pair ON chat_messages(sender_id, recipient_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_chat_recipient ON chat_messages(recipient_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS realtime_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT UNIQUE NOT NULL,
+        target_user_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_realtime_target_seq
+        ON realtime_events(target_user_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_realtime_target_created
+        ON realtime_events(target_user_id, created_at);
     `);
 
     this.seedDefaultAccounts();
@@ -1053,6 +1251,35 @@ class SqliteVaultStore implements VaultStore {
 
   async close(): Promise<void> {
     this.sqlite?.close();
+  }
+
+  async saveFileBlob(
+    storageKey: string,
+    buffer: Buffer,
+    _mimeType: string,
+  ): Promise<void> {
+    fs.mkdirSync(UPLOAD_DIR, {recursive: true});
+    const filePath = resolveSafeUploadPath(storageKey);
+    await fs.promises.writeFile(filePath, buffer);
+  }
+
+  async openFileStream(
+    storageKey: string,
+  ): Promise<NodeJS.ReadableStream | null> {
+    const filePath = resolveSafeUploadPath(storageKey);
+    if (!fs.existsSync(filePath)) return null;
+    return fs.createReadStream(filePath);
+  }
+
+  async deleteFileBlob(storageKey: string): Promise<void> {
+    try {
+      const filePath = resolveSafeUploadPath(storageKey);
+      if (fs.existsSync(filePath)) {
+        await fs.promises.unlink(filePath);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private seedDefaultAccounts(): void {
@@ -1067,7 +1294,10 @@ class SqliteVaultStore implements VaultStore {
     const seedTx = this.sqlite.transaction(() => {
       const now = new Date().toISOString();
       for (const acc of DEFAULT_USER_ACCOUNTS) {
-        const exists = checkStmt.get(acc.roleId.toLowerCase(), acc.email.toLowerCase());
+        const exists = checkStmt.get(
+          acc.roleId.toLowerCase(),
+          acc.email.toLowerCase(),
+        );
         if (!exists) {
           insertStmt.run(
             crypto.randomUUID(),
@@ -1079,7 +1309,9 @@ class SqliteVaultStore implements VaultStore {
           );
         }
       }
-      this.sqlite.prepare("UPDATE users SET role = 'user' WHERE role != 'user'").run();
+      this.sqlite
+        .prepare("UPDATE users SET role = 'user' WHERE role != 'user'")
+        .run();
     });
 
     seedTx();
@@ -1664,44 +1896,163 @@ class SqliteVaultStore implements VaultStore {
         msg.created_at,
       );
   }
+
+  // ---- Serverless-Safe Incremental Realtime Cursor Events ----
+
+  async appendRealtimeEvents(
+    targetUserIds: Iterable<string>,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const uniqueTargets = [...new Set(targetUserIds)].filter(
+      (id) => typeof id === 'string' && id.length > 0,
+    );
+    if (uniqueTargets.length === 0) return;
+
+    const createdAt = new Date().toISOString();
+    const serialized = JSON.stringify(payload);
+    const insertStmt = this.sqlite.prepare(
+      `INSERT INTO realtime_events (id, target_user_id, event_type, payload, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    const runTx = this.sqlite.transaction(() => {
+      for (const uid of uniqueTargets) {
+        insertStmt.run(
+          crypto.randomUUID(),
+          uid,
+          eventType,
+          serialized,
+          createdAt,
+        );
+      }
+      // Trim events older than 24 hours to keep local DB compact
+      const cutoff = new Date(Date.now() - REALTIME_EVENT_TTL_MS).toISOString();
+      this.sqlite
+        .prepare(`DELETE FROM realtime_events WHERE created_at < ?`)
+        .run(cutoff);
+    });
+    runTx();
+  }
+
+  async listRealtimeEventsForUser(
+    userId: string,
+    options?: {afterSeq?: number; since?: string; limit?: number},
+  ): Promise<RealtimeEventRow[]> {
+    const limit = Math.min(Math.max(1, options?.limit ?? 100), 200);
+    if (
+      typeof options?.afterSeq === 'number' &&
+      Number.isFinite(options.afterSeq) &&
+      options.afterSeq >= 0
+    ) {
+      return this.sqlite
+        .prepare(
+          `SELECT seq, id, target_user_id, event_type, payload, created_at
+           FROM realtime_events
+           WHERE target_user_id = ? AND seq > ?
+           ORDER BY seq ASC
+           LIMIT ?`,
+        )
+        .all(userId, Math.floor(options.afterSeq), limit) as RealtimeEventRow[];
+    }
+    if (typeof options?.since === 'string' && options.since.trim()) {
+      return this.sqlite
+        .prepare(
+          `SELECT seq, id, target_user_id, event_type, payload, created_at
+           FROM realtime_events
+           WHERE target_user_id = ? AND created_at > ?
+           ORDER BY seq ASC
+           LIMIT ?`,
+        )
+        .all(userId, options.since.trim(), limit) as RealtimeEventRow[];
+    }
+    return this.sqlite
+      .prepare(
+        `SELECT seq, id, target_user_id, event_type, payload, created_at
+         FROM realtime_events
+         WHERE target_user_id = ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(userId, limit) as RealtimeEventRow[];
+  }
+
+  async getLatestRealtimeSeqForUser(userId: string): Promise<number> {
+    const row = this.sqlite
+      .prepare(
+        `SELECT MAX(seq) AS max_seq FROM realtime_events WHERE target_user_id = ?`,
+      )
+      .get(userId) as {max_seq: number | null} | undefined;
+    return row?.max_seq ?? 0;
+  }
 }
 
 // ============================================================================
-// ACTIVE STORE SINGLETON & INITIALIZATION
+// SERVERLESS-SAFE GLOBAL CONNECTION CACHE (Reused across warm Vercel invocations)
 // ============================================================================
 
-let activeStore: VaultStore | null = null;
+interface GlobalDbCache {
+  store: VaultStore | null;
+  promise: Promise<VaultStore> | null;
+}
+
+const globalForDb = globalThis as typeof globalThis & {
+  __lockdocDbCache?: GlobalDbCache;
+};
+
+const dbCache: GlobalDbCache =
+  globalForDb.__lockdocDbCache ??
+  (globalForDb.__lockdocDbCache = {store: null, promise: null});
 
 export function getStore(): VaultStore {
-  if (!activeStore) {
-    throw new Error('Database has not been initialized yet. Call initDatabase() first.');
+  if (!dbCache.store) {
+    throw new Error(
+      'Database has not been initialized yet. Call initDatabase() first.',
+    );
   }
-  return activeStore;
+  return dbCache.store;
 }
 
 export async function initDatabase(): Promise<VaultStore> {
-  if (activeStore) return activeStore;
+  if (dbCache.store) return dbCache.store;
+  if (dbCache.promise) return dbCache.promise;
 
-  const mongoUri = (process.env.MONGODB_URI ?? '').trim();
-  const mongoDbName = (process.env.MONGODB_DB_NAME ?? 'lockdoc').trim() || 'lockdoc';
+  dbCache.promise = (async () => {
+    const mongoUri = (process.env.MONGODB_URI ?? '').trim();
+    const mongoDbName =
+      (process.env.MONGODB_DB_NAME ?? 'lockdoc').trim() || 'lockdoc';
+    const isVercel = Boolean(process.env.VERCEL);
 
-  if (mongoUri) {
-    const mongoStore = new MongoVaultStore(mongoUri, mongoDbName);
-    await mongoStore.init();
-    activeStore = mongoStore;
+    if (mongoUri) {
+      const mongoStore = new MongoVaultStore(mongoUri, mongoDbName);
+      await mongoStore.init();
+      dbCache.store = mongoStore;
+      console.log(
+        `[LOCKDOC] Connected to MongoDB Atlas database "${mongoDbName}" (pooled on globalThis; 10 default accounts verified).`,
+      );
+      return dbCache.store;
+    }
+
+    if (isVercel) {
+      throw new Error(
+        'MONGODB_URI environment variable is missing. Configure MONGODB_URI (and optional MONGODB_DB_NAME) in Vercel Project Settings -> Environment Variables.',
+      );
+    }
+
+    const sqliteStore = new SqliteVaultStore();
+    await sqliteStore.init();
+    dbCache.store = sqliteStore;
     console.log(
-      `[LOCKDOC] Connected to MongoDB database "${mongoDbName}" (10 default accounts verified).`,
+      '[LOCKDOC] Running with local persistent database (set MONGODB_URI in Secrets/.env to connect to MongoDB; 10 default accounts verified).',
     );
-    return activeStore;
-  }
+    return dbCache.store;
+  })().catch((err) => {
+    // Allow subsequent requests to retry if initialization failed transiently
+    dbCache.promise = null;
+    throw err;
+  });
 
-  const sqliteStore = new SqliteVaultStore();
-  await sqliteStore.init();
-  activeStore = sqliteStore;
-  console.log(
-    '[LOCKDOC] Running with local persistent database (set MONGODB_URI in Secrets/.env to connect to MongoDB; 10 default accounts verified).',
-  );
-  return activeStore;
+  return dbCache.promise;
 }
 
 export async function appendAuditLog(input: AppendAuditInput): Promise<AuditLogRow> {

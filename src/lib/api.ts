@@ -334,6 +334,27 @@ export const api = {
       body: JSON.stringify({recipientId, body, documentId}),
     }),
 
+  pollRealtimeEvents: (params?: {
+    afterSeq?: number;
+    since?: string;
+    init?: boolean;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.init) qs.set('init', '1');
+    if (typeof params?.afterSeq === 'number' && Number.isFinite(params.afterSeq)) {
+      qs.set('afterSeq', String(Math.floor(params.afterSeq)));
+    }
+    if (params?.since) qs.set('since', params.since);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{
+      events: Array<Record<string, unknown>>;
+      cursor: {seq: number; timestamp: string};
+      serverTime: string;
+    }>(`/api/realtime/events${suffix}`);
+  },
+
   fetchDocumentBlob: async (
     target: {kind: 'document'; id: string} | {kind: 'shareToken'; token: string},
     mode: 'view' | 'download',

@@ -170,7 +170,26 @@ export class RealtimeHub {
     }
   }
 
+  private persistEvents(
+    userIds: Iterable<string>,
+    event: RealtimeServerEvent,
+  ): void {
+    if (event.type === 'connected') return;
+    import('./db.ts')
+      .then(({getStore}) =>
+        getStore().appendRealtimeEvents(
+          userIds,
+          event.type,
+          event as unknown as Record<string, unknown>,
+        ),
+      )
+      .catch(() => {
+        // Non-fatal: WebSocket push still completes even if event log write fails
+      });
+  }
+
   emitToUser(userId: string, event: RealtimeServerEvent): void {
+    this.persistEvents([userId], event);
     const bucket = this.socketsByUser.get(userId);
     if (!bucket || bucket.size === 0) return;
     for (const ws of bucket) {
@@ -179,9 +198,15 @@ export class RealtimeHub {
   }
 
   emitToUsers(userIds: Iterable<string>, event: RealtimeServerEvent): void {
-    const unique = new Set(userIds);
+    const unique = [...new Set(userIds)];
+    if (unique.length === 0) return;
+    this.persistEvents(unique, event);
     for (const uid of unique) {
-      this.emitToUser(uid, event);
+      const bucket = this.socketsByUser.get(uid);
+      if (!bucket || bucket.size === 0) continue;
+      for (const ws of bucket) {
+        this.send(ws, event);
+      }
     }
   }
 

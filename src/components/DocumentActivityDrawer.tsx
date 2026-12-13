@@ -50,26 +50,37 @@ export function DocumentActivityDrawer({
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'access' | 'sharing'>('all');
 
-  const loadActivity = useCallback(async (docId: string) => {
-    setLoading(true);
-    setError(null);
+  const loadActivity = useCallback(async (docId: string, silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await api.getDocumentAuditLog(docId);
       setEntries(res.entries);
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : 'Unable to load file activity.',
-      );
+      if (!silent) {
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : 'Unable to load file activity.',
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (!document) return;
-    loadActivity(document.id);
+    loadActivity(document.id, false);
+  }, [document, loadActivity]);
+
+  useEffect(() => {
+    if (!document || refreshSignal === 0) return;
+    loadActivity(document.id, true);
   }, [document, refreshSignal, loadActivity]);
 
   useEffect(() => {
